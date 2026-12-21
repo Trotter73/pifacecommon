@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pifacecommon"
+dynamic = ["version"]
+description = "The PiFace common functions module."
+readme = "README.md"
+requires-python = ">=3.7"
+license = {text = "GPL-3.0-or-later"}
+authors = [{name = "Thomas Preston", email = "thomas.preston@openlx.org.uk"}]
+keywords = ["piface", "raspberrypi", "openlx"]
+classifiers = [
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.urls]
+Homepage = "https://github.com/Trotter73/pifacecommon"
+Upstream = "https://github.com/piface/pifacecommon"
+
+[tool.setuptools]
+packages = ["pifacecommon"]
+license-files = ["COPYING"]
+
+[tool.setuptools.dynamic]
+version = {attr = "pifacecommon.version.__version__"}

@@ -1,2 +1,2 @@
-include README.md
-include CHANGELOG
+include CHANGELOG COPYING README.md
+recursive-include tests *.py

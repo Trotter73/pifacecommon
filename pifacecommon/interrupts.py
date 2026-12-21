@@ -262,7 +262,7 @@ def watch_port_events(port, chip, pin_function_maps, event_queue,
     :param chip: The chip we are waiting for interrupts on.
     :type chip: :class:`pifacecommon.mcp23s17.MCP23S17`
     :param pin_function_maps: A list of classes that have inheritted from
-        :class:`FunctionMap`\ s describing what to do with events.
+        :class:`FunctionMap` objects describing what to do with events.
     :type pin_function_maps: list
     :param event_queue: A queue to put events on.
     :type event_queue: :py:class:`multiprocessing.Queue`
@@ -312,7 +312,7 @@ def handle_events(
     """Waits for events on the event queue and calls the registered functions.
 
     :param function_maps: A list of classes that have inheritted from
-        :class:`FunctionMap`\ s describing what to do with events.
+        :class:`FunctionMap` objects describing what to do with events.
     :type function_maps: list
     :param event_queue: A queue to put events on.
     :type event_queue: :py:class:`multiprocessing.Queue`
