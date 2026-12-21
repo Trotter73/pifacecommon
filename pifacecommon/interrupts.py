@@ -1,6 +1,8 @@
+import os
 import threading
 import multiprocessing
 import select
+import signal
 import time
 import errno
 from .core import get_bit_num
@@ -28,6 +30,19 @@ READY_FOR_EVENTS = "ready for events"
 
 # deboucing
 DEFAULT_SETTLE_TIME = 0.020  # 20ms
+
+
+# The detector runs in a child process that inherits the SPI file descriptor,
+# so it must be *forked*. Python 3.14 changed the default start method on
+# Linux to "forkserver", which would not work here, so ask for fork explicitly
+# (Python 2 only has fork).
+if hasattr(multiprocessing, "get_context"):
+    _mp = multiprocessing.get_context("fork")
+else:
+    _mp = multiprocessing
+
+# seconds to wait for the detector/dispatcher to stop in deactivate()
+DEACTIVATE_TIMEOUT = 2
 
 
 class Timeout(Exception):
@@ -97,7 +112,7 @@ class EventQueue(object):
         super(EventQueue, self).__init__()
         self.last_event_time = [0]*8  # last event time on each pin
         self.pin_function_maps = pin_function_maps
-        self.queue = multiprocessing.Queue()
+        self.queue = _mp.Queue()
 
     def add_event(self, event):
         """Adds events to the queue. Will ignore events that occur before the
@@ -153,7 +168,7 @@ class PortEventListener(object):
         self.chip = chip
         self.pin_function_maps = list()
         self.event_queue = EventQueue(self.pin_function_maps)
-        self.detector = multiprocessing.Process(
+        self.detector = _mp.Process(
             target=watch_port_events,
             args=(
                 self.port,
@@ -214,14 +229,25 @@ class PortEventListener(object):
         self.detector.start()
         self.dispatcher.start()
 
-    def deactivate(self):
+    def deactivate(self, timeout=DEACTIVATE_TIMEOUT):
         """When deactivated the :class:`PortEventListener` will not run
         anything.
+
+        Never blocks for longer than about ``timeout`` seconds per step: if
+        the detector process ignores SIGTERM it is killed.
+
+        :param timeout: Seconds to wait for each part to stop.
+        :type timeout: float
         """
         self.event_queue.put(self.TERMINATE_SIGNAL)
-        self.dispatcher.join()
-        self.detector.terminate()
-        self.detector.join()
+        if self.dispatcher.ident is not None:  # i.e. it was started
+            self.dispatcher.join(timeout)
+        if self.detector.pid is not None:  # i.e. it was started
+            self.detector.terminate()
+            self.detector.join(timeout)
+            if self.detector.is_alive():
+                os.kill(self.detector.pid, signal.SIGKILL)
+                self.detector.join(timeout)
 
 
 class GPIOInterruptDevice(object):
@@ -267,6 +293,13 @@ def watch_port_events(port, chip, pin_function_maps, event_queue,
     :param event_queue: A queue to put events on.
     :type event_queue: :py:class:`multiprocessing.Queue`
     """
+    # This process is forked from the main program, so it inherits any signal
+    # handlers the program has installed (e.g. a Ctrl-C handler that just sets
+    # a flag). Those would stop this process from ever being terminated, which
+    # made deactivate() hang forever. Start from the defaults instead.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+
     # set up epoll
     gpio25 = open(GPIO_INTERRUPT_DEVICE_VALUE, 'r')  # change to use 'with'?
     epoll = select.epoll()
