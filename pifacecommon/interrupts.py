@@ -16,15 +16,84 @@ IODIR_BOTH = None
 # IN_EVENT_DIR_OFF = INPUT_DIRECTION_OFF = 1
 # IN_EVENT_DIR_BOTH = INPUT_DIRECTION_BOTH = None
 
-GPIO_INTERRUPT_PIN = 25
-GPIO_INTERRUPT_DEVICE = "/sys/class/gpio/gpio%d" % GPIO_INTERRUPT_PIN
+# The PiFace interrupt line is wired to BCM GPIO 25 on the Raspberry Pi header.
+GPIO_INTERRUPT_BCM_PIN = 25
+
+# Where the kernel exposes GPIO to userspace. (A variable so tests can point
+# it at a fake tree.)
+GPIO_SYSFS_ROOT = "/sys/class/gpio"
+
+# Set this environment variable to force the sysfs GPIO number to use, e.g.
+# PIFACE_INTERRUPT_GPIO=537, if automatic detection ever gets it wrong.
+GPIO_INTERRUPT_ENV_VAR = "PIFACE_INTERRUPT_GPIO"
+
+# Labels of the gpiochips that drive the Raspberry Pi 40-pin header.
+_HEADER_GPIOCHIP_LABELS = (
+    "pinctrl-bcm",  # pinctrl-bcm2835, pinctrl-bcm2711, ...
+    "pinctrl-rp1",  # Raspberry Pi 5
+    "bcm2835",
+    "bcm2708",
+    "bcm2709",
+)
+
+
+def _read_text(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def find_sysfs_gpio_number(bcm_pin, sysfs_root=None):
+    """Returns the number to use in /sys/class/gpio for a BCM GPIO number.
+
+    Older kernels number the header GPIOs from 0, so BCM 25 is gpio25. Since
+    Linux 6.x the header's gpiochip has a base offset (for example 512), so
+    BCM 25 is gpio537 (and the offset differs between Pi models). The right
+    number is the base of the gpiochip that drives the header plus the BCM
+    number.
+
+    :param bcm_pin: The BCM GPIO number.
+    :type bcm_pin: int
+    :param sysfs_root: Override the sysfs GPIO directory (for testing).
+    :type sysfs_root: string
+    :returns: int -- the number to write to the sysfs ``export`` file.
+    """
+    root = sysfs_root or GPIO_SYSFS_ROOT
+    try:
+        names = sorted(n for n in os.listdir(root)
+                       if n.startswith("gpiochip"))
+    except OSError:
+        return bcm_pin  # no sysfs GPIO here; nothing better to offer
+
+    for name in names:
+        try:
+            label = _read_text(os.path.join(root, name, "label"))
+            base = int(_read_text(os.path.join(root, name, "base")))
+            ngpio = int(_read_text(os.path.join(root, name, "ngpio")))
+        except (OSError, ValueError):
+            continue
+        if bcm_pin < ngpio and label.startswith(_HEADER_GPIOCHIP_LABELS):
+            return base + bcm_pin
+    return bcm_pin
+
+
+def _get_gpio_interrupt_pin():
+    override = os.environ.get(GPIO_INTERRUPT_ENV_VAR)
+    if override:
+        return int(override)
+    return find_sysfs_gpio_number(GPIO_INTERRUPT_BCM_PIN)
+
+
+# The sysfs GPIO number of the interrupt line (what gets exported).
+GPIO_INTERRUPT_PIN = _get_gpio_interrupt_pin()
+GPIO_INTERRUPT_DEVICE = "%s/gpio%d" % (GPIO_SYSFS_ROOT, GPIO_INTERRUPT_PIN)
 GPIO_INTERRUPT_DEVICE_EDGE = '%s/edge' % GPIO_INTERRUPT_DEVICE
 GPIO_INTERRUPT_DEVICE_VALUE = '%s/value' % GPIO_INTERRUPT_DEVICE
-GPIO_EXPORT_FILE = "/sys/class/gpio/export"
-GPIO_UNEXPORT_FILE = "/sys/class/gpio/unexport"
+GPIO_EXPORT_FILE = "%s/export" % GPIO_SYSFS_ROOT
+GPIO_UNEXPORT_FILE = "%s/unexport" % GPIO_SYSFS_ROOT
 
 # max seconds to wait for file I/O (when enabling interrupts)
 FILE_IO_TIMEOUT = 1
+FILE_IO_RETRY_DELAY = 0.01  # seconds between retries
 
 READY_FOR_EVENTS = "ready for events"
 
@@ -46,6 +115,10 @@ DEACTIVATE_TIMEOUT = 2
 
 
 class Timeout(Exception):
+    pass
+
+
+class InterruptEnableException(Exception):
     pass
 
 
@@ -260,7 +333,7 @@ class GPIOInterruptDevice(object):
         except Timeout as e:
             raise InterruptEnableException(
                 "There was an error bringing gpio%d into userspace. %s" %
-                (GPIO_INTERRUPT_PIN, e.message)
+                (GPIO_INTERRUPT_PIN, e)
             )
 
     def gpio_interrupts_disable(self):
@@ -434,19 +507,26 @@ def deactivate_gpio_interrupt():
 def set_gpio_interrupt_edge(edge='falling'):
     """Set the interrupt edge on the userspace GPIO pin.
 
+    Right after the pin is exported the ``edge`` file can exist before udev
+    has made it writable, so keep trying (politely) for a short while.
+
     :param edge: The interrupt edge ('none', 'falling', 'rising').
     :type edge: string
+    :raises: :class:`Timeout` if the edge file never becomes writable.
     """
     # we're only interested in the falling edge (1 -> 0)
-    start_time = time.time()
-    time_limit = start_time + FILE_IO_TIMEOUT
-    while time.time() < time_limit:
+    time_limit = time.time() + FILE_IO_TIMEOUT
+    while True:
         try:
             with open(GPIO_INTERRUPT_DEVICE_EDGE, 'w') as gpio_edge:
                 gpio_edge.write(edge)
                 return
-        except IOError:
-            pass
+        except IOError as e:
+            if time.time() >= time_limit:
+                raise Timeout(
+                    "Could not set the edge on %s: %s" %
+                    (GPIO_INTERRUPT_DEVICE_EDGE, e))
+        time.sleep(FILE_IO_RETRY_DELAY)
 
 
 def wait_until_file_exists(filename):
@@ -454,17 +534,17 @@ def wait_until_file_exists(filename):
 
     :param filename: The name of the file to wait for.
     :type filename: string
+    :raises: :class:`Timeout` if the file does not appear in time.
     """
-    start_time = time.time()
-    time_limit = start_time + FILE_IO_TIMEOUT
-    while time.time() < time_limit:
+    time_limit = time.time() + FILE_IO_TIMEOUT
+    while True:
         try:
             with open(filename):
                 return
         except IOError:
-            pass
-
-    raise Timeout("Waiting too long for %s." % filename)
+            if time.time() >= time_limit:
+                raise Timeout("Waiting too long for %s." % filename)
+        time.sleep(FILE_IO_RETRY_DELAY)
 
 
 # def disable_interrupts(port):
