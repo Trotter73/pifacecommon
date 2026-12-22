@@ -7,6 +7,7 @@ the kernel's spidev driver would (struct spi_ioc_transfer from
     python3 -m unittest discover -s tests
 """
 import ctypes
+import errno
 import struct
 import unittest
 from unittest import mock
@@ -46,6 +47,27 @@ class FakeKernel(object):
             transfers.append(dict(data=data, speed=speed, delay=delay,
                                   cs_change=cs_change, len=length))
         self.calls.append((fd, request, transfers))
+
+
+class AligningKernel(FakeKernel):
+    """Like recent spidev: every transfer is rounded up to the DMA alignment
+    and the total must fit the bounce buffer, else EMSGSIZE before anything
+    is sent."""
+    def __init__(self, align=32, bufsiz=4096, **kw):
+        super(AligningKernel, self).__init__(**kw)
+        self.align, self.bufsiz = align, bufsiz
+        self.rejected = 0
+
+    def __call__(self, fd, request, arg):
+        raw = bytes(bytearray(arg))
+        total = 0
+        for i in range(len(raw) // 32):
+            length = KERNEL_LAYOUT.unpack_from(raw, i * 32)[2]
+            total += -(-length // self.align) * self.align
+        if total > self.bufsiz:
+            self.rejected += 1
+            raise OSError(errno.EMSGSIZE, "Message too long")
+        return super(AligningKernel, self).__call__(fd, request, arg)
 
 
 class SpisendMany(unittest.TestCase):
@@ -123,6 +145,64 @@ class SpisendMany(unittest.TestCase):
         ctrl = chip._get_spi_control_byte(mcp.WRITE_CMD)
         self.assertEqual(frames, [bytes((ctrl, mcp.GPIOB, 0x11)),
                                   bytes((ctrl, mcp.GPIOB, 0x22))])
+
+
+class KernelLimits(unittest.TestCase):
+    def send(self, kernel, n, dev=None):
+        dev = dev or make_device()
+        frames = [bytes([0x40, 0x13, i & 0xFF]) for i in range(n)]
+        with mock.patch.object(spi, "ioctl", kernel):
+            result = dev.spisend_many(frames, [i for i in range(n)])
+        sent = [t["data"] for c in kernel.calls for t in c[2]]
+        return dev, frames, sent, result
+
+    def test_too_long_is_split_and_every_frame_sent_once_in_order(self):
+        kernel = AligningKernel(align=32)  # a Pi 1: 128 transfers per call
+        dev, frames, sent, result = self.send(kernel, 300)
+        self.assertEqual(sent, frames)
+        self.assertEqual(len(result), 300)
+        self.assertEqual(dev.max_transfers_per_call, 128)
+
+    def test_delays_and_cs_change_survive_the_split(self):
+        kernel = AligningKernel(align=32)
+        self.send(kernel, 300)
+        transfers = [t for c in kernel.calls for t in c[2]]
+        self.assertEqual([t["delay"] for t in transfers], list(range(300)))
+        for _, _, chunk in kernel.calls:
+            self.assertEqual([t["cs_change"] for t in chunk],
+                             [1] * (len(chunk) - 1) + [0])
+
+    def test_limit_is_remembered_so_only_the_first_call_is_rejected(self):
+        kernel = AligningKernel(align=128)  # 64-bit Pi: 32 per call
+        dev, frames, sent, _ = self.send(kernel, 200)
+        self.assertEqual(dev.max_transfers_per_call, 32)
+        rejected = kernel.rejected
+        self.assertGreater(rejected, 0)
+        self.send(kernel, 200, dev)
+        self.assertEqual(kernel.rejected, rejected)
+
+    def test_callback_sees_each_frame_exactly_once(self):
+        seen = []
+        dev = make_device()
+        dev.spi_callback = seen.append
+        kernel = AligningKernel(align=32)
+        _, frames, _, _ = self.send(kernel, 300, dev)
+        self.assertEqual(seen, frames)
+
+    def test_a_single_frame_that_is_too_long_still_raises(self):
+        kernel = AligningKernel(align=32, bufsiz=16)
+        with mock.patch.object(spi, "ioctl", kernel):
+            with self.assertRaises(OSError) as cm:
+                make_device().spisend_many([b"abc"])
+        self.assertEqual(cm.exception.errno, errno.EMSGSIZE)
+
+    def test_other_errors_are_not_swallowed(self):
+        def boom(fd, request, arg):
+            raise OSError(errno.EIO, "I/O error")
+        with mock.patch.object(spi, "ioctl", boom):
+            with self.assertRaises(OSError):
+                make_device().spisend_many([b"abc"] * 3)
+
 
 
 if __name__ == "__main__":
