@@ -170,6 +170,20 @@ class MCP23S17(SPIDevice):
         ctrl_byte = self._get_spi_control_byte(WRITE_CMD)
         self.spisend(chr(ctrl_byte)+chr(address)+chr(data))
 
+    def write_many(self, writes, delays=None):
+        """Writes several registers with as few system calls as possible.
+        Equivalent to calling :meth:`write` for each one, in order.
+
+        :param writes: (data, address) pairs.
+        :type writes: list of tuples
+        :param delays: Microseconds to wait after each write. Optional.
+        :type delays: list of int
+        """
+        ctrl_byte = self._get_spi_control_byte(WRITE_CMD)
+        self.spisend_many(
+            [bytes((ctrl_byte, address, data)) for data, address in writes],
+            delays)
+
     # Python 2 support
     _pyver_read = _py3read if PY3 else _py2read
     _pyver_write = _py3write if PY3 else _py2write

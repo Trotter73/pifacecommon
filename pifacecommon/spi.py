@@ -9,6 +9,11 @@ SPI_HELP_LINK = "http://piface.github.io/pifacecommon/installation.html" \
     "#enable-the-spi-module"
 
 
+# One SPI_IOC_MESSAGE call may carry at most this many transfers (the kernel
+# also limits the total bytes per call to 4096 by default).
+MAX_TRANSFERS_PER_CALL = 256
+
+
 class SPIInitError(Exception):
     pass
 
@@ -75,3 +80,59 @@ class SPIDevice(object):
         # send the spi command
         ioctl(self.fd, SPI_IOC_MESSAGE(1), transfer)
         return ctypes.string_at(rbuffer, ctypes.sizeof(rbuffer))
+
+    def spisend_many(self, frames, delays=None):
+        """Sends several short frames in as few system calls as possible.
+
+        Each frame is a separate SPI transaction: the chip select is released
+        between frames, exactly as if :meth:`spisend` had been called once per
+        frame. The point is speed: every call into the kernel from Python
+        costs a lot of CPU on a slow Raspberry Pi, and this makes one call for
+        up to ``MAX_TRANSFERS_PER_CALL`` frames instead of one each.
+
+        :param frames: The frames to send, in order.
+        :type frames: list of bytes
+        :param delays: Microseconds to wait after each frame (before the
+            chip select is released), same length as frames. Optional.
+        :type delays: list of int
+        :returns: list of bytes -- what the SPI device sent back for each frame
+        """
+        frames = [bytes(f) for f in frames]
+        if delays is None:
+            delays = [0] * len(frames)
+        if len(delays) != len(frames):
+            raise ValueError("delays must have one entry per frame")
+        received = []
+        step = MAX_TRANSFERS_PER_CALL
+        for start in range(0, len(frames), step):
+            received.extend(self._spisend_chunk(frames[start:start + step],
+                                                delays[start:start + step]))
+        return received
+
+    def _spisend_chunk(self, frames, delays):
+        count = len(frames)
+        if count == 0:
+            return []
+        wbuffer = ctypes.create_string_buffer(b"".join(frames))
+        rbuffer = ctypes.create_string_buffer(len(wbuffer.raw))
+        transfers = (spi_ioc_transfer * count)()
+        offset = 0
+        for i, frame in enumerate(frames):
+            transfers[i].tx_buf = ctypes.addressof(wbuffer) + offset
+            transfers[i].rx_buf = ctypes.addressof(rbuffer) + offset
+            transfers[i].len = len(frame)
+            transfers[i].speed_hz = self.speed_hz
+            transfers[i].delay_usecs = delays[i]
+            # deselect the chip between frames; on the last one, 0 lets go too
+            transfers[i].cs_change = 1 if i < count - 1 else 0
+            offset += len(frame)
+        if self.spi_callback is not None:
+            for frame in frames:
+                self.spi_callback(frame)
+        ioctl(self.fd, SPI_IOC_MESSAGE(count), transfers)
+        raw = ctypes.string_at(rbuffer, offset)
+        result, offset = [], 0
+        for frame in frames:
+            result.append(raw[offset:offset + len(frame)])
+            offset += len(frame)
+        return result
