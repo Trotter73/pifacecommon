@@ -1,6 +1,20 @@
 Change Log
 ==========
 
+Unreleased (Trotter73 fork)
+---------------------------
+- Find the interrupt GPIO number at run time instead of hard-coding 25 (kernel
+  6.x offsets sysfs numbers). `PIFACE_INTERRUPT_GPIO` overrides it.
+- Make `PortEventListener.deactivate()` reliable: reset signal handlers in the
+  detector process, join with a timeout then kill, use the `fork` start method
+  explicitly (Python 3.14 changed the default).
+- `set_gpio_interrupt_edge` raises `Timeout` if the pin never appears.
+- Package with setuptools via `pyproject.toml` (`distutils` is gone in 3.12).
+- Add `SPIDevice.spisend_many` and `MCP23S17.write_many`: many SPI frames in
+  one system call, adapting to the kernel's per-call size limit
+  (`max_transfers_per_call`).
+- Python 2 is no longer supported.
+
 v4.2.2
 ------
 -  Set explicit SPI frequency to allow board to work in newer kernels which has too high default frequency (PR#23)
