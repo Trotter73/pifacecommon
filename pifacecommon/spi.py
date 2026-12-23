@@ -1,5 +1,6 @@
 import posix
 import ctypes
+import errno
 from fcntl import ioctl
 from .linux_spi_spidev import spi_ioc_transfer, SPI_IOC_MESSAGE
 
@@ -7,6 +8,12 @@ from .linux_spi_spidev import spi_ioc_transfer, SPI_IOC_MESSAGE
 SPIDEV = '/dev/spidev'
 SPI_HELP_LINK = "http://piface.github.io/pifacecommon/installation.html" \
     "#enable-the-spi-module"
+
+
+# The most transfers spisend_many tries to put in one SPI_IOC_MESSAGE call.
+# The kernel's own limit is lower and depends on the system; see
+# SPIDevice.max_transfers_per_call, which adapts to it.
+MAX_TRANSFERS_PER_CALL = 256
 
 
 class SPIInitError(Exception):
@@ -75,3 +82,85 @@ class SPIDevice(object):
         # send the spi command
         ioctl(self.fd, SPI_IOC_MESSAGE(1), transfer)
         return ctypes.string_at(rbuffer, ctypes.sizeof(rbuffer))
+
+    def spisend_many(self, frames, delays=None):
+        """Sends several short frames in as few system calls as possible.
+
+        Each frame is a separate SPI transaction: the chip select is released
+        between frames, exactly as if :meth:`spisend` had been called once per
+        frame. The point is speed: every call into the kernel from Python
+        costs a lot of CPU on a slow Raspberry Pi, and this makes one call for
+        up to ``max_transfers_per_call`` frames instead of one each.
+
+        :param frames: The frames to send, in order.
+        :type frames: list of bytes
+        :param delays: Microseconds to wait after each frame (before the
+            chip select is released), same length as frames. Optional.
+        :type delays: list of int
+        :returns: list of bytes -- what the SPI device sent back for each frame
+        """
+        frames = [bytes(f) for f in frames]
+        if delays is None:
+            delays = [0] * len(frames)
+        if len(delays) != len(frames):
+            raise ValueError("delays must have one entry per frame")
+        return self._send_in_chunks(frames, delays)
+
+    def _send_in_chunks(self, frames, delays):
+        received = []
+        start = 0
+        while start < len(frames):
+            # re-read each time: _spisend_chunk lowers it if the kernel
+            # says a call was too big
+            step = self.max_transfers_per_call
+            received.extend(self._spisend_chunk(frames[start:start + step],
+                                                delays[start:start + step]))
+            start += step
+        return received
+
+    #: Most transfers sent in one system call. spidev limits the total size
+    #: of a call to its buffer (4096 bytes by default) and recent kernels
+    #: round every transfer up to the DMA alignment (32 bytes on a Pi 1,
+    #: 128 on 64-bit Pis), so three-byte frames use up that buffer far
+    #: sooner than their length suggests. The right figure depends on the
+    #: kernel, so this starts optimistic and is lowered the first time the
+    #: kernel answers EMSGSIZE.
+    max_transfers_per_call = MAX_TRANSFERS_PER_CALL
+
+    def _spisend_chunk(self, frames, delays):
+        count = len(frames)
+        if count == 0:
+            return []
+        wbuffer = ctypes.create_string_buffer(b"".join(frames))
+        rbuffer = ctypes.create_string_buffer(len(wbuffer.raw))
+        transfers = (spi_ioc_transfer * count)()
+        offset = 0
+        for i, frame in enumerate(frames):
+            transfers[i].tx_buf = ctypes.addressof(wbuffer) + offset
+            transfers[i].rx_buf = ctypes.addressof(rbuffer) + offset
+            transfers[i].len = len(frame)
+            transfers[i].speed_hz = self.speed_hz
+            transfers[i].delay_usecs = delays[i]
+            # deselect the chip between frames; on the last one, 0 lets go too
+            transfers[i].cs_change = 1 if i < count - 1 else 0
+            offset += len(frame)
+        try:
+            ioctl(self.fd, SPI_IOC_MESSAGE(count), transfers)
+        except OSError as error:
+            if error.errno != errno.EMSGSIZE or count == 1:
+                raise
+            # spidev checks the whole message before it sends any of it, so
+            # nothing has gone out: split it in two and remember the size.
+            # The limit is bufsiz / alignment, a power of two in practice,
+            # so use the largest power of two below the failed size.
+            self.max_transfers_per_call = 1 << ((count - 1).bit_length() - 1)
+            return self._send_in_chunks(frames, delays)
+        if self.spi_callback is not None:
+            for frame in frames:
+                self.spi_callback(frame)
+        raw = ctypes.string_at(rbuffer, offset)
+        result, offset = [], 0
+        for frame in frames:
+            result.append(raw[offset:offset + len(frame)])
+            offset += len(frame)
+        return result
