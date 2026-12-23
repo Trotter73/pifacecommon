@@ -1,8 +1,8 @@
 Change Log
 ==========
 
-Unreleased (Trotter73 fork)
----------------------------
+v4.3.0 (Trotter73 fork)
+-----------------------
 - Find the interrupt GPIO number at run time instead of hard-coding 25 (kernel
   6.x offsets sysfs numbers). `PIFACE_INTERRUPT_GPIO` overrides it.
 - Make `PortEventListener.deactivate()` reliable: reset signal handlers in the
